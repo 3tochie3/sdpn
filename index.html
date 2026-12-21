@@ -187,8 +187,24 @@ button { font: inherit; color: inherit; cursor: pointer; }
 @keyframes tick { to { stroke-dashoffset: 0; } }
 .options.locked .opt:not(.picked) { opacity: .45; }
 .quiz-foot { display: flex; justify-content: space-between; align-items: center; margin-top: 16px; font-family: var(--mono); font-size: 12px; color: var(--ink-faint); }
-.back-link { background: none; border: 0; padding: 8px 0; font-family: var(--mono); font-size: 12.5px; color: var(--ink-soft); }
-.tg-back .back-link { visibility: hidden; }
+.back-link {
+  min-height: 44px; min-width: 110px; padding: 9px 16px;
+  color: var(--blue); border: 1px solid var(--blue); border-radius: 4px;
+  background: rgba(255,255,255,.28); font: 600 15px/1.3 var(--sans); touch-action: manipulation;
+}
+#q-card-no { margin-left: auto; }
+.back-link:active { background: var(--blue-soft); }
+.back-link:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
+@media (max-height: 710px), (max-width: 350px) {
+  #quiz-sheet { display: grid; grid-template-columns: minmax(0,1fr) auto; column-gap: 8px; align-items: center; padding: 16px; }
+  #quiz-sheet > * { grid-column: 1 / -1; }
+  #quiz-sheet .pages { margin: 9px 0; }
+  #quiz-sheet .q-num { grid-area: 3 / 1; line-height: 1.4; }
+  #quiz-sheet .quiz-foot { display: contents; }
+  #btn-back { grid-area: 3 / 2; min-width: 94px; padding: 8px 11px; }
+  #q-card-no { grid-column: 1 / -1; margin-top: 12px; }
+  #quiz-sheet .opt { padding: 9px; gap: 9px; }
+}
 
 /* =========================================================
    3. АНАЛИЗ (ЭКГ)
@@ -529,7 +545,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
       <div class="q-text" id="q-text"></div>
       <div class="q-hint" id="q-hint"></div>
       <div class="options" id="options"></div>
-      <div class="quiz-foot"><button class="back-link" id="btn-back" data-t="ui.back"></button><span id="q-card-no"></span></div>
+      <div class="quiz-foot"><button type="button" class="back-link" id="btn-back" hidden></button><span id="q-card-no"></span></div>
     </div>
   </section>
 
@@ -837,7 +853,7 @@ function applyTheme() {
 
 if (IN_TG) {
   document.documentElement.classList.add('tg');
-  document.body.classList.add('tg-main', 'tg-back');
+  document.body.classList.add('tg-main');
   tg.ready();
   tg.expand();
   try { if (tgv('7.7')) tg.disableVerticalSwipes(); } catch (e) {} // чтобы прокрутка бланка не сворачивала приложение
@@ -1511,12 +1527,18 @@ function renderQuestion() {
   $('#pages').innerHTML = Array.from({ length: n }, (_, k) => `<span class="${k < i ? 'done' : k === i ? 'now' : ''}"></span>`).join('');
   $('#q-num').textContent = '№ ' + String(i+1).padStart(2,'0') + '  /  ' + q.place;
   $('#q-text').textContent = q.q;
-  $('#q-hint').textContent = 'Выберите то, что вам ближе.';
+  const back = $('#btn-back');
+  back.hidden = IN_TG && i === 0;
+  back.textContent = i ? CONTENT.ui.back : '← К началу';
+  back.setAttribute('aria-label', i ? 'Назад к вопросу ' + i : 'К началу анкеты');
+  $('#q-hint').textContent = state.answers[i] == null
+    ? 'Выберите то, что вам ближе.'
+    : 'Выберите другой вариант или подтвердите прежний.';
   $('#q-card-no').textContent = state.number;
   const box = $('#options');
   box.classList.remove('locked');
   box.innerHTML = state.qOrder[i].map((oi) =>
-    `<button class="opt${state.answers[i] === oi ? ' picked' : ''}" data-oi="${oi}"><span class="box">${TICK}</span><span>${esc(q.options[oi][0])}</span></button>`).join('');
+    `<button class="opt${state.answers[i] === oi ? ' picked' : ''}" data-oi="${oi}" aria-pressed="${state.answers[i] === oi}"><span class="box">${TICK}</span><span>${esc(q.options[oi][0])}</span></button>`).join('');
   const sheet = $('#quiz-sheet');
   sheet.style.animation = 'none'; void sheet.offsetWidth; sheet.style.animation = 'screenIn .32s cubic-bezier(.2,.7,.2,1) both';
 }
@@ -1527,8 +1549,10 @@ $('#options').addEventListener('click', (e) => {
   const box = $('#options');
   if (!b || box.classList.contains('locked')) return;
   box.classList.add('locked');
-  box.querySelectorAll('.opt').forEach((o) => o.classList.remove('picked'));
-  b.classList.add('picked');
+  box.querySelectorAll('.opt').forEach((o) => {
+    o.classList.toggle('picked', o === b);
+    o.setAttribute('aria-pressed', String(o === b));
+  });
   haptic.tap();
   state.answers[state.qi] = +b.dataset.oi;
   advanceTimer = setTimeout(() => {
@@ -1538,10 +1562,11 @@ $('#options').addEventListener('click', (e) => {
 });
 
 function prevQuestion() {
+  if (!$('#s-quiz.active')) return;
   clearTimeout(advanceTimer);
   haptic.tap();
   if (state.qi === 0) { renderStart(); return; }
-  state.qi--; renderQuestion();
+  state.qi--; renderQuestion(); window.scrollTo(0, 0);
 }
 $('#btn-back').addEventListener('click', prevQuestion);
 
