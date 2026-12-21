@@ -77,8 +77,17 @@ def main():
     blocked, ok, fail = [], 0, 0
     sent_log = open(sent_path, "a") if not (a.dry_run or a.only) else None
     for i, p in enumerate(todo, 1):
-        t = tracks.get(p["track"], {"title": p["track"], "url": ""})
-        text = template.format(card=p.get("card") or "—", form=p.get("form") or "СДПН", track=t["title"])
+        t = tracks.get(p["track"])
+        if not t:
+            # В архиве могли остаться треки из предыдущей редакции альбома.
+            t = {"title": "СДПН", "url": ""}
+            if a.kind == "release":
+                template_for_patient = msgs["archivedRelease"]
+            else:
+                template_for_patient = template
+        else:
+            template_for_patient = template
+        text = template_for_patient.format(card=p.get("card") or "—", form=p.get("form") or "СДПН", track=t["title"])
         payload = {"chat_id": p["id"], "text": text}
         link = t["url"] or msgs.get("albumUrl")
         if a.kind == "release" and link:

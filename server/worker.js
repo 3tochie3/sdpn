@@ -44,19 +44,19 @@ const TEXT = {
       : c.phase === 'released'
         ? `Препарат ${ALB(site)} уже поступил на все площадки.\n<blockquote>Процедурный лист открыт полностью.</blockquote>`
         : `Препарат ${ALB(site)} · ${ART(site)} проходит последние испытания.\n\n` +
-          `<blockquote>Вам выдан <b>процедурный лист</b>: курс из 7 процедур начнётся за неделю до поступления препарата на площадки.</blockquote>\n` +
-          `Дежурный врач будет сообщать о каждой процедуре и лично пришлёт назначение в день релиза.`) +
+          `<blockquote>За семь дней до релиза откроется первый сниппет. Дальше каждый день в разделе «Процедуры» будет появляться ещё один материал.</blockquote>\n` +
+          `Я напомню о каждом новом материале и пришлю ваше назначение в день выхода альбома.`) +
     STOP,
   openProc: '▶ Открыть процедурный лист',
   start:
     HEAD +
-    `Регистратура открыта.\n<b>Пациент, пройдите обследование.</b>\n\n` +
+    `Какая песня вам подходит?\n\n<b>Ответьте на 10 вопросов о себе. Доктор Точка подберёт вам трек.</b>\n\nЕсли хотите услышать фрагменты песен до выхода альбома, после теста нажмите «Встать на учёт».\n\n` +
     `Альбом <b>«СДПН»</b> — ${ART()}.`,
   startBtn: 'Пройти обследование',
   stop: '<b>Вы сняты с учёта.</b>\nСообщений от дежурного врача больше не будет.\n\n<i>Вернуться: пройдите обследование и снова нажмите «Встать на учёт».</i>',
   other: '<i>Дежурный врач принимает только через регистратуру.</i>',
 };
-const BANNER_V = '1'; // поменять, если перерисовали баннеры (Telegram кэширует картинки по адресу)
+const BANNER_V = '2'; // поменять, если перерисовали баннеры (Telegram кэширует картинки по адресу)
 const banner = (env, id) => `${env.MINIAPP_URL}stories/bot-${id}.jpg?v=${BANNER_V}`;
 
 /* Секреты, вставленные через терминал, иногда приходят с пробелами, переводом строки или BOM — чистим */
@@ -219,16 +219,16 @@ async function webhook(req, env) {
   const msg = upd.message;
   if (!msg || msg.chat.type !== 'private') return new Response('ok');
   const text = (msg.text || '').trim();
-  const appBtn = { reply_markup: { inline_keyboard: [[{ text: TEXT.startBtn, web_app: { url: env.MINIAPP_URL } }]] } };
+  const appBtn = { reply_markup: { inline_keyboard: [[{ text: TEXT.startBtn, web_app: { url: env.MINIAPP_URL + '?v=week2' } }]] } };
 
   const isAdmin = clean(env.ADMIN_IDS).split(',').filter(Boolean).includes(String(msg.from && msg.from.id));
   if (text.startsWith('/preview') && isAdmin) { // только авторам; остальным — как на любой текст
     // скрытая команда автора: открыть приложение в предрелизном режиме (v= — чтобы Telegram не открыл старую копию)
     const v = Date.now();
     const preview = { reply_markup: { inline_keyboard: [
-      [{ text: 'Первый день предзаказа · новый пользователь', web_app: { url: `${env.MINIAPP_URL}?days=7&fresh=1&v=${v}` } }],
-      [{ text: 'Накануне релиза (открыты все 7 дней)', web_app: { url: `${env.MINIAPP_URL}?days=1&v=${v}` } }],
-      [{ text: 'За 5 дней до релиза', web_app: { url: `${env.MINIAPP_URL}?days=5&v=${v}` } }],
+      [{ text: 'Первый день · пройти тест с нуля', web_app: { url: `${env.MINIAPP_URL}?days=7&fresh=1&v=${v}` } }],
+      [{ text: 'Накануне релиза · открыты все 7 дней', web_app: { url: `${env.MINIAPP_URL}?days=1&tab=proc&v=${v}` } }],
+      [{ text: 'За 5 дней до релиза · открыты 3 дня', web_app: { url: `${env.MINIAPP_URL}?days=5&tab=proc&v=${v}` } }],
     ] } };
     await tg(env, 'sendMessage', { chat_id: msg.chat.id, text: 'Режим предпросмотра. Выберите, какой день показать.\nСниппеты в предпросмотре доступны только авторам.', ...preview });
   } else if (text.startsWith('/start')) {
@@ -249,7 +249,8 @@ async function status(req, env) {
   if (!data) return json({ error: 'bad signature' }, 401);
   const user = JSON.parse(data.get('user') || '{}');
   const row = user.id ? await env.DB.prepare('SELECT active FROM patients WHERE id = ?').bind(user.id).first() : null;
-  return json({ active: !!(row && row.active) });
+  const release = Date.parse(env.RELEASE_DATE || "");
+  return json({ active: !!(row && row.active), releaseAt: Number.isFinite(release) ? release : null, now: Date.now() });
 }
 
 /* ---------- Сниппеты процедурного листа ----------
@@ -259,7 +260,7 @@ async function status(req, env) {
 const DAY_MS = 864e5;
 async function teaser(req, env) {
   const body = JSON.parse(await req.text());
-  const key = typeof body.key === 'string' && /^day([1-9])$/.exec(body.key);
+  const key = typeof body.key === 'string' && /^day([1-7])$/.exec(body.key);
   if (!key) return json({ error: 'bad key' }, 400);
   const day = parseInt(key[1], 10);
 
@@ -279,7 +280,7 @@ async function teaser(req, env) {
   }
   if (!allowed) return json({ error: 'locked' }, 403);
 
-  const { value, metadata } = await env.TEASERS.getWithMetadata(body.key, { type: 'arrayBuffer' });
+  const { value, metadata } = await env.TEASERS.getWithMetadata('week-v2-' + body.key, { type: 'arrayBuffer' });
   if (!value) return json({ error: 'not uploaded' }, 404);
   return new Response(value, {
     headers: { 'Content-Type': (metadata && metadata.type) || 'audio/mpeg', 'Cache-Control': 'private, no-store' },
@@ -309,13 +310,13 @@ const BATCH = 40;              // сообщений за один запуск 
 
 /* Строки для каждого дня курса (под процедурный план; {tracks} — число треков). Уточнить вместе с планом. */
 const DAILY_LINES = [
-  'Курс подготовки начат. Медицинская карта заведена.',
-  'Выписка из истории болезни готова. Читать в тишине.',
-  'Первая доза препарата выдана. Принимать через наушники.',
-  'Снимок препарата готов. Изображение проявляется не сразу.',
-  'Опубликован состав препарата. Действующих веществ: {tracks}.',
-  'Доза увеличена. Действует на слух и зрение.',
-  'Последняя ночь без препарата. Зарядите наушники. Освободите ночь.',
+  "Открылся первый сниппет. С него начинаем предрелизную неделю.",
+  "Второй сниппет уже в приложении. Привет из Артёма!",
+  "Сегодня можно послушать начало «Монолога».",
+  "Сегодня в процедурном листе можно рассмотреть обложку альбома.",
+  "Открылся фрагмент «Трансфлорации». Послушайте, как начинается припев.",
+  "Сегодня показываем короткое видео из интро. Включите звук.",
+  "Завтра выйдет «СДПН». Перед релизом открываем фрагмент заключительной песни."
 ];
 
 /* Все треки пациента (по всем его обследованиям). В базе — через запятую, без повторов. */
@@ -348,8 +349,8 @@ function campaignNow(env, now = Date.now()) {
   if (now >= release && now < release + RELEASE_WINDOW_H * 36e5) return { key: 'release' };
   for (let n = 1; n <= 7; n++) {
     const opens = release - (8 - n) * DAY_MS;           // процедура N открывается в 00:00 МСК своего дня
-    const at = opens + SEND_HOUR_MSK * 36e5;             // а сообщение уходит в 19:00 того же дня
-    if (now >= at && now < at + DAILY_WINDOW_H * 36e5) return { key: `day${n}`, n, daysLeft: 8 - n };
+    const at = opens + ((SEND_HOUR_MSK - 3) * 36e5 - opens % DAY_MS + DAY_MS) % DAY_MS;             // а сообщение уходит в 19:00 того же дня
+    if (now >= at && now < Math.min(at + DAILY_WINDOW_H * 36e5, opens + DAY_MS)) return { key: `day${n}`, n, daysLeft: 8 - n };
   }
   return null;
 }
@@ -363,13 +364,21 @@ async function loadSite(env) {
   const album = (/albumUrl:\s*'([^']*)'/.exec(html) || [])[1] || '';
   const presave = (/presaveUrl:\s*'([^']*)'/.exec(html) || [])[1] || '';
   const channel = (/channel:\s*'([^']*)'/.exec(html) || [])[1] || '';
-  return { procs, tracks, album, presave, channel };
+  if (!Object.keys(tracks).length) throw new Error('Не удалось прочитать список назначений');
+  const trackCount = Object.keys(tracks).length + Number(/^\s*intro:\s*'[^']+'/m.test(html));
+  return { procs, tracks, trackCount, album, presave, channel };
 }
 function buildMessage(c, p, site, env) {
   if (c.key === 'release') {
     // Курс пройден, альбом вышел: все треки, назначенные пациенту за все обследования, + кнопка на альбом
-    const ids = trackList(p);
-    const titles = ids.map((id) => `— <b>«${escHtml((site.tracks[id] || { title: id }).title)}»</b>`);
+    const ids = trackList(p).filter(id => Object.prototype.hasOwnProperty.call(site.tracks, id));
+    // Не выдаём архивный трек за часть релиза. В старой карте он остаётся.
+    if (!ids.length) return {
+      photo: banner(env, 'release'),
+      html: HEAD + 'Альбом ' + ALB(site) + ' уже вышел. Ваше прежнее назначение осталось в архиве. Пройдите новое обследование, чтобы получить трек из финальной версии альбома.' + STOP,
+      reply_markup: { inline_keyboard: [[{ text: 'Пройти обследование', web_app: { url: env.MINIAPP_URL } }]] },
+    };
+    const titles = ids.map((id) => `— <b>«${escHtml(site.tracks[id].title)}»</b>`);
     const rows = [[site.album
       ? { text: '▶ Слушать «СДПН»', url: site.album }
       : { text: '▶ Открыть медкарту', web_app: { url: appUrl(env, 'hist') } }]];
@@ -381,21 +390,21 @@ function buildMessage(c, p, site, env) {
         `Карта № <code>${escHtml(p.card || '—')}</code> · диагноз <b>${escHtml(p.form || 'СДПН')}</b>\n` +
         (ids.length > 1 ? `<b>Ваши назначения по результатам обследований:</b>\n` : `<b>Ваше назначение:</b>\n`) +
         titles.join('\n') + `\nс альбома ${ALB(site)} — ${ART(site)}.\n\n` +
-        `<blockquote>Способ применения: аурикулярно, через наушники.\nРежим: ежедневно, предпочтительно ночью, на высокой громкости.\n` +
+        `<blockquote>Способ применения: аурикулярно, через наушники.\nРежим: ежедневно, предпочтительно ночью, на комфортной громкости.\n` +
         `Длительность курса: до восстановления эмоциональной нестабильности.</blockquote>` + STOP,
       reply_markup: { inline_keyboard: rows },
     };
   }
   const title = site.procs[c.n - 1] || `Процедура № ${c.n}`;
-  const line = (DAILY_LINES[c.n - 1] || '').replace('{tracks}', String(Object.keys(site.tracks).length));
+  const line = (DAILY_LINES[c.n - 1] || '').replace('{tracks}', String(site.trackCount ?? Object.keys(site.tracks).length));
   return {
     photo: banner(env, `day${c.n}`),
     html: HEAD + `<b>ПРОЦЕДУРНЫЙ ЛИСТ · ДЕНЬ ${c.n} ИЗ 7</b>\n\n` +
-      `Пациент, открыта процедура № ${c.n}:\n<b>«${escHtml(title)}»</b>\n<i>${escHtml(line)}</i>\n\n` +
+      `Новый материал\n<b>«${escHtml(title)}»</b>\n<i>${escHtml(line)}</i>\n\n` +
       `<blockquote>До выхода ${ALB(site)}: <b>${DAYS(c.daysLeft)}</b></blockquote>\n` +
-      `Пропуск процедур не рекомендуется.` + STOP,
+      `Пропущенные дни можно открыть в процедурном листе.` + STOP,
     reply_markup: { inline_keyboard: [
-      [{ text: '▶ Принять процедуру', web_app: { url: appUrl(env, 'proc') } }],
+      [{ text: 'Открыть в приложении', web_app: { url: appUrl(env, 'proc') } }],
       ...(site.presave ? [[{ text: 'Предзаказ «СДПН»', url: site.presave }]] : []), // пресейв — если ссылка уже вписана
     ] },
   };
