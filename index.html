@@ -462,6 +462,11 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .why:empty{display:none}
 .proc.gated .week-list .p-row{opacity:1}
 .proc.gated .week-list .p-head{min-height:44px}
+.reg-card.confirmed .r-done,.enrolled-note{font:700 17px/1.3 var(--serif);color:var(--blue);padding:0 0 3px}
+.enrolled-note{font-size:15px;margin-top:12px}
+.reg-card.confirmed .r-text{font-size:15px;margin:5px 0 13px}
+.reg-card [aria-busy=true]{opacity:.75;cursor:progress}
+
 
 
 </style>
@@ -637,7 +642,7 @@ const CONTENT = {
     regBtn: 'Встать на учёт',
     regPrivacy: 'Для рассылки сохраняем Telegram ID, номер карты, код формы, назначения, дату и статус учёта. Ответы в регистратуру не передаются. Снять с учёта — команда /stop в чате с ботом.',
     regDone: 'Вы на учёте.',
-    regDenied: 'Без разрешения писать вам дежурный врач не сможет сообщить о поступлении препарата.',
+    regDenied: 'Чтобы встать на учёт, разрешите боту присылать сообщения. Результат теста уже сохранён.',
     regError: 'Регистратура перегружена. Попробуйте ещё раз чуть позже.',
     regOnlyTg: 'Встать на учёт можно, открыв обследование в Telegram.',
     procTitle: 'Процедурный лист',
@@ -1206,33 +1211,66 @@ function clearMedia() {
     delete teaserCache[key];p.then(u=>URL.revokeObjectURL(u)).catch(()=>{});
   }
 }
+let confirmedAt=0, statusIssue='', signingUp=false;
+const sessionHint='Сессия Telegram истекла. Закройте мини-апп и откройте его заново из чата с ботом.';
+function applyStatus(data,fromSignup=false){
+  const before=serverRelease;
+  if(!(PREVIEW_OK && QS.has('days')) && Object.prototype.hasOwnProperty.call(data,'releaseAt')){
+    serverRelease=Number.isFinite(data.releaseAt)?data.releaseAt:null;
+    if(Number.isFinite(data.now))clockDelta=data.now-Date.now();
+    if(before!==serverRelease && $('#s-start.active'))renderNotice();
+  }
+  const changed=data.active!==isRegistered() || before!==serverRelease;
+  confirmedAt=fromSignup?Date.now():0;
+  statusIssue='';
+  setRegistered(data.active);
+  if(changed && $('#s-result.active') && !signingUp)renderRegCard();
+}
+async function registryRequest(path,body,limit){
+  const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),limit);
+  try{
+    const response=await fetch(CONTENT.api.replace(/\/$/,'')+path,{
+      method:'POST',headers:{'Content-Type':'text/plain'},body:JSON.stringify(body),signal:ctl.signal
+    });
+    if(!response.ok)throw Object.assign(new Error('registry'),{status:response.status});
+    return await response.json();
+  }finally{clearTimeout(timer)}
+}
+function invalidateStatus(){
+  ++statusEpoch;readStatus=null;confirmedAt=0;statusIssue='';
+}
 function syncRegStatus(){
   if(DEMO || FRESH || !IN_TG || !CONTENT.api)return Promise.resolve(true);
   if(readStatus)return readStatus;
-  const epoch=statusEpoch,ctl=new AbortController(),timeout=setTimeout(()=>ctl.abort(),8000);
+  const epoch=statusEpoch;
   const task=(async()=>{
-    try{
-      const response=await fetch(CONTENT.api.replace(/\/$/,'')+'/status',{
-        method:'POST',headers:{'Content-Type':'text/plain'},body:JSON.stringify({initData:tg.initData}),signal:ctl.signal
-      });
-      if(!response.ok)throw Error('status');
-      const data=await response.json();
+    for(const limit of [4500,8500]){
       if(epoch!==statusEpoch)return true;
-      if(typeof data.active!=='boolean')throw Error('status');
-      if(!(PREVIEW_OK && QS.has('days')) && Object.prototype.hasOwnProperty.call(data,'releaseAt')){
-        const before=serverRelease;
-        serverRelease=Number.isFinite(data.releaseAt)?data.releaseAt:null;
-        if(Number.isFinite(data.now))clockDelta=data.now-Date.now();
-        if(before!==serverRelease && $('#s-start.active'))renderNotice();
+      try{
+        const data=await registryRequest('/status',{initData:tg.initData},limit);
+        if(epoch!==statusEpoch)return true;
+        if(typeof data?.active!=='boolean')throw Error('bad status');
+        applyStatus(data);
+        return true;
+      }catch(e){
+        if(epoch!==statusEpoch)return true;
+        if(e.status===401 || e.status===403){
+          confirmedAt=0;statusIssue='session';setRegistered(false);
+          if($('#s-result.active') && !signingUp)renderRegCard();
+          return false;
+        }
+        if(limit===4500)await new Promise(resolve=>setTimeout(resolve,350));
       }
-      const changed=data.active!==isRegistered();
-      setRegistered(data.active);
-      if(changed && $('#s-result.active'))renderRegCard();
-      return true;
-    } catch { if(epoch===statusEpoch)setRegistered(false);return false; }
-    finally {clearTimeout(timeout);if(epoch===statusEpoch)readStatus=null;}
+    }
+    if(epoch!==statusEpoch)return true;
+    // Отсутствие связи не означает снятие с учёта. Ничего не открываем по старым данным.
+    statusIssue='network';confirmedAt=0;clearMedia();
+    return false;
   })();
-  readStatus=task;return task;
+  readStatus=task;
+  const reset=()=>{if(readStatus===task)readStatus=null};
+  task.then(reset,reset);
+  return task;
 }
 function calendarInfo(){
   if(!DEMO)return releaseInfo();
@@ -1251,19 +1289,24 @@ function gateAction(){
   $('#reg-card').scrollIntoView({block:'center'});
 }
 let viewEpoch=0;
-async function showProcedures(){
+async function showProcedures(force=false){
   const id=++viewEpoch;
   clearTimeout(calendarTimer);
   if(currentDose)currentDose.pause();
   const box=$('#proc');
   box.hidden=false;
-  box.innerHTML='<h2>Процедуры</h2><p class="p-sub">Проверяем статус учёта…</p>';
   setMain(null);setBack(null);
+  // Сразу после записи используем подтверждение сервера. При возврате в Telegram перепроверяем /stop.
+  if(!force && !readStatus && confirmedAt && Date.now()>=confirmedAt && Date.now()-confirmedAt<15000 && isRegistered()){
+    renderProcedures();return;
+  }
+  box.innerHTML='<h2>Процедуры</h2><p class="p-sub" role="status">Проверяем статус учёта…</p>';
   const ok=await syncRegStatus();
   if(id!==viewEpoch||!$('#s-proc.active'))return;
   if(!ok){
-    box.innerHTML='<h2>Процедуры</h2><p>Не удалось проверить статус учёта. Проверьте соединение и попробуйте ещё раз.</p><button class="btn btn-primary" id="check-status">Повторить</button>';
-    $('#check-status').onclick=showProcedures;return;
+    const reason=statusIssue==='session'?sessionHint:'Нет ответа от регистратуры. Проверьте соединение и попробуйте ещё раз.';
+    box.innerHTML='<h2>Процедуры</h2><p role="status">'+esc(reason)+'</p><button class="btn btn-primary" id="check-status">Повторить</button>';
+    $('#check-status').onclick=()=>showProcedures(true);return;
   }
   renderProcedures();
 }
@@ -1277,13 +1320,14 @@ function renderProcedures(){
   box.classList.toggle('gated',gated);
   const title='<div class="week-head"><h2>Процедуры</h2>'+(!gated?'<span>Открыто '+opened+' из 7</span>':'')+'</div>';
   const hint = gated?'За неделю до выхода альбома здесь каждый день открывается один новый материал. Доступ получают те, кто встал на учёт.':
-    !opened ? (r.phase==='none'?'Дата выхода пока не объявлена. Бот напишет, когда откроется первый материал.':'Первый материал откроется за 7 дней до выхода альбома.') :
+    !opened ? (r.phase==='none'?'Дата выхода пока не объявлена. Первый сниппет откроется за 7 дней до релиза. Бот напомнит в Telegram.':'Первый материал откроется за 7 дней до выхода альбома.') :
     opened===7 ? (r.phase==='released'?'Альбом вышел. Все материалы доступны повторно.':'Завтра релиз. Все семь материалов уже доступны.') :
     'Каждый день открывается один материал. Предыдущие остаются доступны.';
   const label=!DEMO && !IN_TG && CONTENT.api?'Открыть в Telegram':historyCache.some(h=>isCurrentTrack(h.t))?'Перейти к постановке на учёт':'Пройти тест';
   const actions=gated?'<button class="btn btn-primary mb-dup" id="btn-gate">'+label+'</button>':'';
   const newest=r.phase==='released'?0:opened-1;
-  box.innerHTML=demoTitle+title+'<p class="week-hint">'+hint+'</p>'+actions+
+  const confirmation=!gated&&!DEMO?'<div class="enrolled-note">✓ Вы на учёте</div>':'';
+  box.innerHTML=demoTitle+title+confirmation+'<p class="week-hint">'+hint+'</p>'+actions+
     '<div class="week-list">'+list.map((p,i)=>{
       const open=!gated&&i<opened,focus=open&&i===newest;
       const delay=r.phase==='prerelease'?r.daysLeft+i-7:null;
@@ -1354,7 +1398,7 @@ $('#proc').addEventListener('click',e=>{
 });
 document.addEventListener('visibilitychange',()=>{
   if(document.hidden){if(currentDose)currentDose.pause();return;}
-  if($('#s-proc.active'))showProcedures();
+  if($('#s-proc.active'))showProcedures(true);
   else if(IN_TG)syncRegStatus();
 });
 
@@ -1851,10 +1895,18 @@ function renderRegCard() {
   if(jump){jump.textContent=label;jump.onclick=()=>{if(DEMO && !isRegistered()){register();return}if(isRegistered())openTab('s-proc');else box.scrollIntoView({behavior:'smooth',block:'center'})}}
   $('#btn-rx').textContent=rxLabel();
   if($('#s-result.active') && !$('#overlay.on'))setMain(rxLabel().toUpperCase(),acceptRx,'#2442a3');
-  box.innerHTML = `<div class="r-title">${esc(P.regTitle)}</div><div class="r-text">${esc(msg)}</div>` +
-    (isRegistered() ? `<div class="r-done">✓ ${esc(P.regDone)}</div><button class="btn btn-primary" id="btn-open-proc">${esc(P.openProcBtn)}</button>`
-      : `<div class="r-next" id="r-next" hidden></div><button class="btn btn-primary" id="btn-reg">${esc(DEMO?"Встать на учёт в демо":P.regBtn)}</button>`) +
-    `<div class="r-priv">${DEMO?"Только на этом устройстве":esc(P.regPrivacy)}</div>`;
+const on=isRegistered();
+  const next=DEMO?msg:r.phase==='released'?'Все семь материалов уже доступны.':
+    r.phase==='prerelease' && r.daysLeft<=7?'Сегодняшний материал уже открыт. Пропущенные дни тоже доступны.':
+    'Первый сниппет откроется за 7 дней до релиза. Бот напомнит в Telegram. Дальше каждый день будет открываться ещё один материал.';
+  box.classList.toggle('confirmed',on);
+  box.innerHTML=(on
+    ? '<div class="r-done" role="status">✓ '+esc(P.regDone)+'</div><div class="r-text">'+esc(next)+'</div>'+
+      '<button class="btn btn-primary" id="btn-open-proc">'+esc(P.openProcBtn)+'</button>'
+    : '<div class="r-title">'+esc(P.regTitle)+'</div><div class="r-text">'+esc(msg)+'</div>'+
+      '<div class="r-next" id="r-next" hidden></div><button class="btn btn-primary" id="btn-reg">'+esc(DEMO?'Встать на учёт в демо':P.regBtn)+'</button>')+
+    '<div class="r-priv">'+(DEMO?'Только на этом устройстве':on?'Снять с учёта — команда /stop в чате с ботом.':esc(P.regPrivacy))+'</div>';
+
   const b = $('#btn-reg');
   if (b) b.addEventListener('click', register);
   const op = $('#btn-open-proc');
@@ -1872,30 +1924,51 @@ function askWriteAccess() {
   });
 }
 async function register() {
-  const P = CONTENT.prerelease;
+  const P=CONTENT.prerelease;
+  if(signingUp || isRegistered())return;
   haptic.tap();
   if(DEMO||FRESH){setRegistered(true);refreshRegViews();openTab('s-proc');return}
-  if (!IN_TG) { openUrl(CONTENT.links.miniApp); return; }
-  const b = $('#btn-reg');
-  if (!(await askWriteAccess())) { alertMsg(P.regDenied); return; }
-  b.disabled = true; b.style.opacity = .6;
-  try {
-    const res = await fetch(CONTENT.api.replace(/\/$/, '') + '/register', {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain' }, // text/plain — без CORS-предзапроса
-      // history — все треки из «Результатов»: в день релиза бот перечислит их все
-      body: JSON.stringify({ initData: tg.initData, track: state.result.trackId, form: state.result.form.code, card: state.number,
-        history: [...new Set(historyCache.map((h) => h.t).filter(isCurrentTrack))] }),
-    });
-    if (!res.ok) throw new Error(res.status);
-    statusEpoch++; readStatus=null;setRegistered(true);
+  if(!IN_TG){openUrl(CONTENT.links.miniApp);return}
+  const b=$('#btn-reg');
+  if(!b)return;
+  const payload={
+    initData:tg.initData,track:state.result.trackId,form:state.result.form.code,card:state.number,
+    history:[...new Set(historyCache.map(h=>h.t).filter(isCurrentTrack))]
+  };
+  signingUp=true;
+  b.disabled=true;b.setAttribute('aria-busy','true');
+  b.textContent='Запрашиваем разрешение…';
+  let done=false;
+  try{
+    if(!(await askWriteAccess())){alertMsg(P.regDenied);return}
+    b.textContent='Ставим на учёт…';
+    invalidateStatus();
+    try{
+      const data=await registryRequest('/register',payload,12500);
+      if(data?.ok!==true || data.active===false)throw Error('registration');
+      invalidateStatus();
+      applyStatus({...data,active:true},true);
+      done=true;
+    }catch(error){
+      if(error.status===401 || error.status===403){alertMsg(sessionHint);return}
+      // Если подтверждение потерялось после записи, только читаем статус. Не дублируем регистрацию.
+      b.textContent='Проверяем запись…';
+      invalidateStatus();
+      done=await syncRegStatus() && isRegistered();
+      if(!done){alertMsg(statusIssue==='session'?sessionHint:'Не удалось подтвердить запись. Проверьте соединение и попробуйте ещё раз.');return}
+    }
     haptic.ok();
-    refreshRegViews();
-  } catch (e) {
-    b.disabled = false; b.style.opacity = '';
-    alertMsg(P.regError);
+  }finally{
+    signingUp=false;
+    if(done || isRegistered()){
+      refreshRegViews();
+      if($('#s-result.active') && !$('#reg-card').hidden)$('#reg-card').scrollIntoView({block:'center'});
+    }else{
+      b.disabled=false;b.removeAttribute('aria-busy');b.textContent=P.regBtn;
+    }
   }
 }
+
 $('#btn-rx').addEventListener('click', acceptRx);
 $('#btn-again').addEventListener('click', () => { haptic.tap(); state.result = null; renderStart(); });
 $('#btn-channel').addEventListener('click', (e) => { haptic.tap(); e.currentTarget.classList.remove('glow'); if (!openUrl(CONTENT.links.channel)) alertMsg(CONTENT.ui.noChannel); });

@@ -72,13 +72,13 @@ export default {
   async scheduled(event, rawEnv, ctx) {
     ctx.waitUntil(runCampaign(cleanEnv(rawEnv)).catch((e) => console.error(e)));
   },
-  async fetch(req, rawEnv) {
+  async fetch(req, rawEnv, ctx) {
     const env = cleanEnv(rawEnv);
     const url = new URL(req.url);
     const cors = corsHeaders(req, env);
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
     try {
-      if (url.pathname === '/register' && req.method === 'POST') return withCors(await register(req, env), cors);
+      if (url.pathname === '/register' && req.method === 'POST') return withCors(await register(req, env, ctx), cors);
       if (url.pathname === '/stats' && req.method === 'GET') return withCors(await stats(env), cors);
       if (url.pathname === '/status' && req.method === 'POST') return withCors(await status(req, env), cors);
       if (url.pathname === '/teaser' && req.method === 'POST') return withCors(await teaser(req, env), cors);
@@ -102,7 +102,7 @@ export default {
 };
 
 /* ---------- Регистрация из Mini App ---------- */
-async function register(req, env) {
+async function register(req, env, ctx) {
   const body = JSON.parse(await req.text());
   const data = await verifyInitData(body.initData || '', env.BOT_TOKEN);
   if (!data) return json({ error: 'bad signature' }, 401);
@@ -126,17 +126,28 @@ async function register(req, env) {
 
   // подтверждение — только при первой постановке (или повторной после /stop)
   if (!existing || !existing.active) {
-    const c = courseState(env);
-    let site = { presave: '', album: '', channel: '' };
-    try { site = await loadSite(env); } catch (e) {} // сайт недоступен — просто без ссылок
-    await sendRich(env, {
-      chat_id: user.id,
-      photo: banner(env, 'uchet'),
-      html: TEXT.registered({ card: card || '—', form: form || 'СДПН' }, c, site),
-      reply_markup: { inline_keyboard: registeredButtons(env, c, site) },
-    });
+    // Сначала подтверждаем запись в базе. Доставка в чат не задерживает мини-апп.
+    const notification = (async () => {
+      const c = courseState(env);
+      let site = { presave: '', album: '', channel: '' };
+      try { site = await loadSite(env); } catch (e) {} // сайт недоступен — просто без ссылок
+      const status = await sendRich(env, {
+        chat_id: user.id,
+        photo: banner(env, 'uchet'),
+        html: TEXT.registered({ card: card || '—', form: form || 'СДПН' }, c, site),
+        reply_markup: { inline_keyboard: registeredButtons(env, c, site) },
+      });
+      if (status >= 400) console.warn('Registration message was not delivered', status);
+    })().catch(() => console.warn('Registration message delivery failed'));
+    if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(notification);
+    else await notification;
   }
-  return json({ ok: true });
+  return json(registrationStatus(true, env));
+}
+
+function registrationStatus(active, env) {
+  const release = Date.parse(env.RELEASE_DATE || '');
+  return { ok: true, active, releaseAt: Number.isFinite(release) ? release : null, now: Date.now() };
 }
 
 /* Кнопки под подтверждением постановки на учёт:
@@ -219,7 +230,7 @@ async function webhook(req, env) {
   const msg = upd.message;
   if (!msg || msg.chat.type !== 'private') return new Response('ok');
   const text = (msg.text || '').trim();
-  const appBtn = { reply_markup: { inline_keyboard: [[{ text: TEXT.startBtn, web_app: { url: env.MINIAPP_URL + '?v=week2' } }]] } };
+  const appBtn = { reply_markup: { inline_keyboard: [[{ text: TEXT.startBtn, web_app: { url: env.MINIAPP_URL + '?v=signup3' } }]] } };
 
   const isAdmin = clean(env.ADMIN_IDS).split(',').filter(Boolean).includes(String(msg.from && msg.from.id));
   if (text.startsWith('/preview') && isAdmin) { // только авторам; остальным — как на любой текст
@@ -249,8 +260,7 @@ async function status(req, env) {
   if (!data) return json({ error: 'bad signature' }, 401);
   const user = JSON.parse(data.get('user') || '{}');
   const row = user.id ? await env.DB.prepare('SELECT active FROM patients WHERE id = ?').bind(user.id).first() : null;
-  const release = Date.parse(env.RELEASE_DATE || "");
-  return json({ active: !!(row && row.active), releaseAt: Number.isFinite(release) ? release : null, now: Date.now() });
+  return json(registrationStatus(!!(row && row.active), env));
 }
 
 /* ---------- Сниппеты процедурного листа ----------
